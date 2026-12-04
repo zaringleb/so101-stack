@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+runs/
+*.mp4
+*.jpg
+*.png
+*.npy
+*.npz
+so101_stack/config.json
+eeprom_changes.json
