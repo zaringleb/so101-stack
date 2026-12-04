@@ -8,9 +8,7 @@ frame, and a square of the known cube size is fitted to the points:
 * the footprint of the points gives the centre and the yaw (mod 90 deg);
 * if only one side face is visible the square is completed away from the camera.
 
-Works for any camera whose pose is known (fixed or on the wrist). Without
-depth (object closer than the camera's minimum range) ``plane_z`` lets the
-same fit run on rays intersected with a known horizontal plane.
+The wrist pose comes from the calibrated arm model; missing depth is ignored.
 """
 
 from __future__ import annotations
@@ -19,9 +17,8 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
-from scipy.spatial import cKDTree
 
-from ...robot.camera import Frame
+from .camera import Frame
 
 
 @dataclass
@@ -110,19 +107,16 @@ def fit_square(P: np.ndarray, size: float, cam_pos: np.ndarray, top_band: float 
             "top_z": top_z, "extent": (float(ext.max()), float(ext.min())), "partial": partial}
 
 
-def detect(frame: Frame, cfg: dict, robot_pts: np.ndarray | None = None,
-           colors: list[str] | None = None, near: np.ndarray | None = None,
-           radius: float = 0.06, on_table: bool = True, plane_z: float | None = None) -> list[Cube]:
+def detect(frame: Frame, cfg: dict, colors: list[str] | None = None,
+           near: np.ndarray | None = None, radius: float = 0.06, on_table: bool = True) -> list[Cube]:
     """Cubes seen in one frame.
 
     ``near``/``radius``: only accept points within that distance of an expected
     position (used for a cube in the gripper, with ``on_table=False``).
-    ``plane_z``: ignore depth and place colour pixels on this horizontal plane.
     """
     size, tz = cfg["cube_size"], cfg["table_z"]
     ws = cfg["workspace"]
     masks = color_masks(frame.color, cfg)
-    tree = cKDTree(robot_pts) if robot_pts is not None and len(robot_pts) else None
     min_px = max(20, int(0.00012 * frame.color.shape[0] * frame.color.shape[1]))
     cam_pos = frame.T[:3, 3]
     found = []
@@ -133,11 +127,7 @@ def detect(frame: Frame, cfg: dict, robot_pts: np.ndarray | None = None,
         for i in range(1, n_lab):
             if stats[i, cv2.CC_STAT_AREA] < min_px:
                 continue
-            if plane_z is None:
-                P, uv = frame.points(lab == i)
-            else:
-                v, u = np.nonzero(lab == i)
-                P = frame.rays_to_plane(np.stack([u, v], 1).astype(float), plane_z)
+            P, _ = frame.points(lab == i)
             if len(P) < 12:
                 continue
             if near is not None:
@@ -147,8 +137,6 @@ def detect(frame: Frame, cfg: dict, robot_pts: np.ndarray | None = None,
                         (P[:, 0] > ws["x"][0] - 0.03) & (P[:, 0] < ws["x"][1] + 0.03) &
                         (P[:, 1] > ws["y"][0] - 0.03) & (P[:, 1] < ws["y"][1] + 0.03))
                 P = P[keep]
-            if tree is not None and len(P):
-                P = P[tree.query(P, distance_upper_bound=0.012)[0] > 0.012]
             if len(P) >= 12:
                 border = (stats[i, cv2.CC_STAT_LEFT] <= 1 or stats[i, cv2.CC_STAT_TOP] <= 1 or
                           stats[i, cv2.CC_STAT_LEFT] + stats[i, cv2.CC_STAT_WIDTH] >= mask.shape[1] - 1 or
@@ -215,22 +203,3 @@ def stacks(cubes: dict[str, Cube], size: float) -> list[list[Cube]]:
         else:
             groups.append([c])
     return groups
-
-
-def arm_agreement(frame: Frame, robot_pts: np.ndarray, tol: float = 0.025) -> float:
-    """Fraction of the modelled arm that the depth image does not contradict.
-
-    Model points are projected into the frame. Where the camera measured a
-    depth clearly beyond a model point, it saw through the place where the
-    arm should be. Low values mean the arm is not where the joint readings
-    say, or the camera moved. NaN if too little of the arm is in view.
-    """
-    p = frame.project(robot_pts)
-    h, w = frame.depth.shape
-    u, v = np.round(p[:, 0]).astype(int), np.round(p[:, 1]).astype(int)
-    ok = (p[:, 2] > 0.05) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
-    zd = frame.depth[v[ok], u[ok]]
-    valid = zd > 0
-    if valid.sum() < 300:
-        return float("nan")
-    return float((zd[valid] < p[ok, 2][valid] + tol).mean())

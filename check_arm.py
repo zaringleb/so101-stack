@@ -10,7 +10,7 @@ import json
 import time
 from pathlib import Path
 
-from so101_stack.robot.arm import Arm
+from so101_stack.arm import Arm
 
 
 def main():

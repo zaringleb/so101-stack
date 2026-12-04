@@ -33,14 +33,6 @@ DEFAULT = {
     # region of the table where cubes are looked for and may be put down (m)
     "workspace": {"x": [0.10, 0.36], "y": [-0.22, 0.22]},
     "cameras": {
-        # Fixed camera. Pose in the base frame: position, a point it looks at.
-        # Intrinsics are those of the colour stream that depth is aligned to.
-        "global": {
-            "model": "D435", "parent": "world",
-            "pos": [0.22, -0.52, 0.40], "lookat": [0.20, 0.0, 0.03], "up": [0, 0, 1],
-            "width": 1280, "height": 720, "fovy": 42.0,
-            "min_z": 0.28, "max_z": 3.0, "baseline": 0.050, "depth_fx": 640.0,
-        },
         # Wrist camera, rigid to the gripper body (fingers along -z, the moving
         # jaw opens toward +x): off to the side of the jaw plane, looking past
         # the fingertips.

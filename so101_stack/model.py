@@ -13,7 +13,7 @@ import mujoco
 import numpy as np
 from scipy.optimize import brentq, least_squares
 
-from ..config import MESH_DIR, ROBOT_XML
+from .config import MESH_DIR, ROBOT_XML
 
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
 TCP_SITE = "gripperframe"       # on the fixed jaw's inner face, 6 mm above the fingertip
@@ -39,7 +39,7 @@ def look_quat(pos, lookat, up) -> np.ndarray:
     return q
 
 
-def build(cfg: dict, cubes: list[dict] | None = None, cine: bool = True) -> mujoco.MjModel:
+def build(cfg: dict, cubes: list[dict] | None = None) -> mujoco.MjModel:
     """Scene model. ``cubes``: [{"name", "pos", "yaw"}], each a free body named cube_<name>."""
     s = mujoco.MjSpec.from_file(str(ROBOT_XML))
     s.meshdir = str(MESH_DIR)
@@ -134,10 +134,6 @@ def build(cfg: dict, cubes: list[dict] | None = None, cine: bool = True) -> mujo
             parent.add_geom(name=f"{name}_bracket", type=BOX, pos=[centre[0], (y0 + y1) / 2, -0.028],
                             size=[0.010, abs(y1 - y0) / 2, 0.005],
                             group=2, contype=2, conaffinity=2, rgba=[0.95, 0.42, 0.05, 1])
-    if cine:
-        p = [0.62, -0.46, 0.50]
-        wb.add_camera(name="cine", pos=p, quat=look_quat(p, [0.19, 0.0, 0.05], [0, 0, 1]), fovy=38)
-
     half = cfg["cube_size"] / 2
     for c in cubes or []:
         yaw = c.get("yaw", 0.0)
@@ -156,7 +152,7 @@ class Kin:
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        self.m = build(cfg, cubes=None, cine=False)
+        self.m = build(cfg, cubes=None)
         self.d = mujoco.MjData(self.m)
         self.site = self.m.site(TCP_SITE).id
         self.tip = self.m.site("jaw_tip").id

@@ -1,8 +1,8 @@
 """Calibration of the real arm from its own wrist RealSense.
 
-    python -m so101_stack.calibration.calibrate mount <outdir>    camera pose on the gripper, from the jaws it sees
+    python -m so101_stack.calibrate mount <outdir>    camera pose on the gripper, from the jaws it sees
                                                 (arm still, torque off, jaws in view, table below)
-    python -m so101_stack.calibration.calibrate zeros <outdir>    MOVES THE ARM through hover poses, fits the table plane
+    python -m so101_stack.calibrate zeros <outdir>    MOVES THE ARM through hover poses, fits the table plane
                                                 in each, solves joint zeros and the table height
                                                 (--replay: solve again from the saved frames; --save)
 
@@ -25,8 +25,7 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from .. import config
-from ..robot import model
+from . import config, model
 
 HERE = Path(__file__).parent
 
@@ -285,10 +284,10 @@ def cube_points(bgr, depth, K, n, ctr) -> dict:
 
 
 def capture_zeros(cfg: dict, out: Path, speed: float = 0.35):
-    from ..robot.real import RealRobot
+    from .real import RealRobot
     out.mkdir(parents=True, exist_ok=True)
     zero, sign = np.array(cfg["arm"]["zero"]), np.array(cfg["arm"]["sign"])
-    robot = RealRobot(cfg, cameras=("wrist",), out=out)
+    robot = RealRobot(cfg, out=out)
     rows = []
     try:
         jaw = robot.q()[5]

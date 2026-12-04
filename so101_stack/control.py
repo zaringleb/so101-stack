@@ -151,7 +151,7 @@ class Controller:
         self._last_pos = s["pos"].copy()
         self._cerr = np.array([self.limits.contact_error[n] for n in NAMES], float)
         self._watchdog = subprocess.Popen(
-            [sys.executable, "-m", "so101_stack.robot.watchdog", self.arm.port,
+            [sys.executable, "-m", "so101_stack.watchdog", self.arm.port,
              str(os.getpid()), str(self.limits.heartbeat_s), "heartbeat"],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, cwd=os.path.dirname(os.path.dirname(os.path.dirname(__file__))))

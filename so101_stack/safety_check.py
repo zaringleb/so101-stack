@@ -1,5 +1,5 @@
 """Checks of the self-collision guard. Run after any change to the model, the home
-pose or the calibration:  python -m so101_stack.calibration.safety_check   (no hardware, no rendering)
+pose or the calibration:  python -m so101_stack.safety_check   (no hardware, no rendering)
 """
 
 from __future__ import annotations
@@ -8,8 +8,7 @@ import sys
 
 import numpy as np
 
-from .. import config
-from ..robot import model
+from . import config, model
 
 
 def main() -> int:
@@ -22,10 +21,10 @@ def main() -> int:
         ok &= good
         print(f"{'ok  ' if good else 'FAIL'} {name}: {text}")
 
-    from ..tasks.cubes.task import Stacker, TILT
+    from .stack import Stacker, TILT
 
     class _Dummy:                      # just enough of a backend to build the planner
-        cameras = ["global", "wrist"]
+        cameras = ["wrist"]
 
         def __init__(self):
             self.kin = kin

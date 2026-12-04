@@ -37,23 +37,6 @@ class Frame:
         p = np.stack([x, y, z], 1) @ self.T[:3, :3].T + self.T[:3, 3]
         return p, np.stack([u, v], 1)
 
-    def rays_to_plane(self, uv: np.ndarray, z_plane: float) -> np.ndarray:
-        """Base-frame points where the pixel rays meet the horizontal plane z = z_plane."""
-        d = np.stack([(uv[:, 0] - self.K[0, 2]) / self.K[0, 0],
-                      (uv[:, 1] - self.K[1, 2]) / self.K[1, 1], np.ones(len(uv))], 1)
-        d = d @ self.T[:3, :3].T
-        o = self.T[:3, 3]
-        s = (z_plane - o[2]) / d[:, 2]
-        return o + d * s[:, None]
-
-    def project(self, xyz) -> np.ndarray:
-        """Base-frame points -> pixel (u, v); also returns depth as a third column."""
-        p = (np.atleast_2d(xyz) - self.T[:3, 3]) @ self.T[:3, :3]
-        z = np.where(np.abs(p[:, 2]) < 1e-9, 1e-9, p[:, 2])
-        return np.stack([self.K[0, 0] * p[:, 0] / z + self.K[0, 2],
-                         self.K[1, 1] * p[:, 1] / z + self.K[1, 2], p[:, 2]], 1)
-
-
 def realsense_depth(z: np.ndarray, fx: float, cam: dict, subpixel: float,
                     rng: np.random.Generator) -> np.ndarray:
     """Turn ideal depth into what a D4xx stereo camera would report.

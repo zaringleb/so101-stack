@@ -1,22 +1,4 @@
-"""Stack coloured cubes: observe -> decide -> act, with every action checked.
-
-The loop is plain code (no model in the loop). After each action a check
-decides between carrying on, retrying, and stopping with ``NeedHelp``:
-
-    joints     the arm reached the commanded joints (no contact stop, small error)
-    arm_seen   the fixed camera's depth image agrees with the arm model
-    visible    every cube is found (colour + depth), where it is expected
-    grip       the jaw stalled at the cube's width (not closed, not jammed open)
-    hold       after lifting, the jaw is still at that width and the wrist
-               camera sees the cube between the fingers
-    placed     the cube sits on the right layer, on target, seen from above
-    stack      final state: the right order, each cube on the one below
-
-What to do next is always decided from a fresh observation, so a dropped
-cube, a cube someone moved, or a collapsed stack are handled by the same
-code as the normal case. ``NeedHelp`` carries the reason and the evidence
-(frames, detections) for whoever is called back.
-"""
+"""Observe wrist RGB-D, move through guarded paths, verify and retry or stop."""
 
 from __future__ import annotations
 
@@ -24,9 +6,9 @@ from collections import Counter
 
 import numpy as np
 
-from . import perception
-from ...robot.model import JOINTS, SELF_MIN, UnsafePath
-from .perception import Cube
+from . import cubes
+from .model import JOINTS, SELF_MIN, UnsafePath
+from .cubes import Cube
 
 TILT = np.radians(35)     # fingers lean back this much from vertical (reach: a
                           # straight-down wrist cannot get above the third layer)
@@ -58,7 +40,6 @@ class Stacker:
         self.max_attempts = max_attempts
         self.place_tol = cfg.get("place_tol", PLACE_TOL)       # accepted xy error of a placed cube
         self.stack_accept = cfg.get("stack_accept", 0.3)       # overview: layer offset accepted (cubes)
-        self.squeeze = cfg.get("align", "turn") == "squeeze"   # how a cube is squared to the jaws
         # Carry / look height of the TCP: fingertips clear the finished stack by 1 cm.
         self.z_hi = self.tz + len(order) * self.size + 0.015
         self.gap_open = self.size + 0.020
@@ -72,8 +53,6 @@ class Stacker:
         self.home = np.array([0.0, -1.5, 0.9, 1.4, -1.52 if self.kin.cam_side > 0 else 1.62, self.jaw_open])
         gap, who = self.kin.self_gap(self.home)
         assert gap > 0.008, f"home pose too close to the arm itself ({who})"
-        self.has_wrist = "wrist" in robot.cameras
-        self.has_global = "global" in robot.cameras
         self.world: dict[str, Cube] = {}
         self.fail = Counter()
         self.mode = "home"
@@ -94,16 +73,12 @@ class Stacker:
 
     def go(self, path, what: str, grip_free: bool = False, speed: float = 1.0,
            may_touch: bool = False) -> dict:
-        """Move and verify the arm got there; one retry, then give up on the step.
-
-        The backend refuses any path on which the arm would touch itself (``UnsafePath``);
-        that fails the step before anything moves.
-        """
+        """Move and verify the arm got there; stop on contact or unsafe geometry."""
         try:
             rep = self.r.move(path, speed=speed, grip_free=grip_free)
         except UnsafePath as exc:
             self.check("clear", False, f"{what}: {exc}")
-            raise StepFailed(f"{what}: {exc}")
+            raise NeedHelp(f"{what}: {exc}") from exc
         if rep["settled"] or (may_touch and rep["contact"]):
             return rep
         err = np.degrees(np.abs(rep["error"]).max())
@@ -114,8 +89,8 @@ class Stacker:
             if rep["settled"]:
                 self.check("joints", True, f"{what}: reached on retry")
                 return rep
-        raise StepFailed(f"{what}: arm did not reach the commanded pose "
-                         f"(error {err:.1f} deg, contact {rep['contact']})")
+        raise NeedHelp(f"{what}: arm did not reach the commanded pose "
+                       f"(error {err:.1f} deg, contact {rep['contact']})")
 
     def pose_over(self, xy, z: float, off: float, seed, jaw: float) -> np.ndarray:
         """Tilted pose with the point ``xy`` at distance ``off`` in front of the fixed jaw face."""
@@ -269,49 +244,26 @@ class Stacker:
 
     # -------------------------------------------------------------- looking
     def observe(self) -> dict[str, Cube]:
-        """Where is every cube? Fixed camera from the home pose; wrist scan as a fallback."""
+        """Scan with the wrist camera; reconcile with verified close views."""
         self.go_home()
-        world, missing = {}, list(self.order)
-        for attempt in range(3):
-            lists = []
-            if self.has_global:
-                f = self.r.frame("global")
-                pts = self.kin.surface(f.q)
-                agree = perception.arm_agreement(f, pts)
-                if not self.check("arm_seen", not agree < 0.85, f"depth agrees with the arm model: {agree:.2f}"):
-                    self.fail["arm_seen"] += 1
-                    if self.fail["arm_seen"] >= 3:
-                        raise NeedHelp("the fixed camera does not see the arm where the joints say it is "
-                                       "(camera moved, or joint calibration off)", agreement=agree)
-                else:
-                    self.fail["arm_seen"] = 0
-                lists.append(perception.detect(f, self.cfg, robot_pts=pts))
-            if not self.has_global or (attempt > 0 and self.has_wrist):
-                lists += self.scan()
-            world = perception.merge(lists)
+        for attempt in range(2):
+            world = cubes.merge(self.scan())
             s = self.size
-            for m in self.order:
-                # A cube that was known and now has another cube sitting on its place is
-                # still there, hidden: keep it rather than report it missing.
-                prev = self.world.get(m)
-                if m not in world and prev is not None and any(
+            for name in self.order:
+                prev = self.world.get(name)
+                if name not in world and prev is not None and any(
                         o.layer > prev.layer and np.linalg.norm(o.xyz[:2] - prev.xyz[:2]) < 0.75 * s
                         for o in world.values()):
-                    world[m] = prev
-            missing = [c for c in self.order if c not in world]
-            self.check("visible", not missing,
-                       "all cubes: " + ", ".join(f"{c.color} L{c.layer}" for c in world.values()) if not missing
-                       else f"missing {missing}")
+                    world[name] = prev
+            missing = [name for name in self.order if name not in world]
+            self.check("visible", not missing, f"missing {missing}" if missing else
+                       ", ".join(f"{c.color} L{c.layer}" for c in world.values()))
             if not missing:
                 break
-            self.r.wait(1.0)
+            self.r.wait(0.5)
         if missing:
-            where = self.find_outside(missing)
-            if where:
-                raise NeedHelp("outside the work area: " + ", ".join(
-                    f"{n} at ({p[0] * 1000:.0f}, {p[1] * 1000:.0f}) mm" for n, p in where.items()),
-                    seen=[c.brief() for c in world.values()])
-            raise NeedHelp(f"cannot find the {', '.join(missing)} cube(s)", seen=[c.brief() for c in world.values()])
+            raise NeedHelp(f"cannot find the {', '.join(missing)} cube(s)",
+                           seen=[c.brief() for c in world.values()])
         for n, c in world.items():
             # A close-up measurement stays valid while the overview still sees the cube there.
             # A cube under another one is seen only from the side, so its fresh estimate is
@@ -319,7 +271,7 @@ class Stacker:
             r = self.refined.get(n)
             covered = c.partial or any(o.layer == c.layer + 1 and np.linalg.norm(o.xyz[:2] - c.xyz[:2]) < 0.75 * s
                                        for o in world.values())
-            tol = 0.6 * s if covered or c.cam == "wrist" else 0.008   # scan views are oblique, rough
+            tol = 0.6 * s if covered or c.cam == "wrist" else 0.008
             # A placement that was checked close-up outranks the overview (on the real arm the
             # overview of a half-hidden cube is a centimetre off): both cubes keep their close-up
             # position while the overview still shows the pair as a stack around that place.
@@ -337,21 +289,7 @@ class Stacker:
             else:
                 self.refined.pop(n, None)
         self.world = world
-        self.show()
         return world
-
-    def find_outside(self, names: list[str]) -> dict:
-        """Where are cubes that are not in the work area? (fixed camera, whole table)"""
-        if not self.has_global:
-            return {}
-        wide = {**self.cfg, "workspace": {"x": [-0.3, 0.8], "y": [-0.6, 0.6]}}
-        f = self.r.frame("global")
-        return {c.color: c.xyz for c in perception.detect(f, wide, robot_pts=self.kin.surface(f.q), colors=names)}
-
-    def show(self, without: str | None = None):
-        """Publish the current belief (drawn into the video / operator view)."""
-        self.r.marks = [(c.xyz + [0, 0, self.size / 2], c.color, c.layer)
-                        for n, c in self.world.items() if n != without]
 
     def scan(self) -> list[list[Cube]]:
         """Look over the workspace with the wrist camera from five bearings.
@@ -366,36 +304,18 @@ class Stacker:
             q = self.pose_over(p, self.z_hi + 0.045, 0.0, self.r.q(), self.kin.jaw_closed + 0.05)
             self.travel(q, "scan pose")
             self.r.wait(0.15)
-            out.append(perception.detect(self.r.frame("wrist"), self.cfg))
+            out.append(cubes.detect(self.r.frame("wrist"), self.cfg))
         self.go_home()
         return out
 
     def look(self, color: str, expect, on_table: bool = True, radius: float = 0.05) -> Cube | None:
-        """Best current view of one cube near ``expect`` (wrist camera if there is one)."""
         self.r.wait(0.15)
-        if self.has_wrist:
-            f = self.r.frame("wrist")
-            d = perception.detect(f, self.cfg, colors=[color], near=np.asarray(expect), radius=radius,
-                                  on_table=on_table)
-            if d:
-                return d[0]
-        if self.has_global:
-            f = self.r.frame("global")
-            d = perception.detect(f, self.cfg, colors=[color], near=np.asarray(expect), radius=radius,
-                                  on_table=on_table)
-            if d:
-                return d[0]
-        return None
+        found = cubes.detect(self.r.frame("wrist"), self.cfg, colors=[color],
+                             near=np.asarray(expect), radius=radius, on_table=on_table)
+        return found[0] if found else None
 
     def hover_look(self, color: str, c: Cube, what: str) -> Cube:
-        """Centre the open jaws over a cube at look height and measure it from there.
-
-        Without a wrist camera there is nothing better than the overview: no move.
-        """
-        if not self.has_wrist:
-            self.travel(self.pose_over(c.xyz[:2], self.z_hi, self.gap_open / 2, self.r.q(), self.jaw_open),
-                        f"over {color}")
-            return c
+        """Centre the open jaws over a cube and measure it from there."""
         q = self.pose_over(c.xyz[:2], self.z_hi, self.gap_open / 2, self.r.q(), self.jaw_open)
         self.travel(q, f"over {color}")
         seen = self.look(color, c.xyz)
@@ -407,7 +327,6 @@ class Stacker:
         if seen.cam == "wrist":
             self.refined[color] = seen
         self.world[color] = seen
-        self.show()
         return seen
 
     # --------------------------------------------------------------- picking
@@ -416,19 +335,15 @@ class Stacker:
         q, _, _ = self.kin.ik(np.r_[xy, self.z_hi], np.array([0, -0.4, 0.8, 1.0, -1.52, 0.0]), tilt=TILT)
         return self.kin.yaw(q)
 
-    def pick(self, color: str, sloppy: bool = False):
-        """Tilted grasp and lift. ``sloppy``: take the cube as it lies, even across its
-        corners (only to bring it within reach of the straight-down grip)."""
+    def pick(self, color: str):
+        """Tilted grasp, verify jaw and cube, then lift."""
         s = self.size
-        wide = s * 0.45 + 0.003 if sloppy else 0.004     # a diagonal pinch is up to 1.41 cubes wide
-        self.say(f"pick {color}" + (" as it lies" if sloppy else ""))
+        self.say(f"pick {color}")
         c = self.hover_look(color, self.world[color], "before grasp")
-        if not sloppy and c.layer == 1 and abs(wrap90(c.yaw - self.heading(c.xyz[:2]))) > ALIGN_TOL:
-            if self.squeeze:
-                c = self.squeeze_align(color, c)
-            else:
-                self.topdown(color, c)
-                c = self.hover_look(color, c, "after turning")
+        if c.layer == 1 and abs(wrap90(c.yaw - self.heading(c.xyz[:2]))) > ALIGN_TOL:
+            if self.cfg.get("align") != "squeeze":
+                raise NeedHelp(f"{color} is not square to the tilted gripper")
+            c = self.squeeze_align(color, c)
         self.world[color] = c
         way = self.access(c.xyz[:2], c.xyz[2], ignore=(color,))
         if way is None:
@@ -440,7 +355,7 @@ class Stacker:
         q_shut = np.r_[down[-1][:5], self.jaw_shut]
         self.r.move(q_shut, grip_free=True, settle=0.5)
         gap = self.kin.opening(self.r.q()[5])
-        if not self.check("grip", s - 0.006 < gap < s + wide, f"jaw stalled at {gap * 1000:.1f} mm (cube {s * 1000:.0f} mm)"):
+        if not self.check("grip", s - 0.006 < gap < s + 0.004, f"jaw stalled at {gap * 1000:.1f} mm (cube {s * 1000:.0f} mm)"):
             self.go(np.r_[down[-1][:5], self.jaw_open], "open")
             raise StepFailed(f"grasp of {color} missed (jaw gap {gap * 1000:.1f} mm)")
         self.grip_gap = gap
@@ -459,7 +374,6 @@ class Stacker:
         self.held_off = R.T @ (seen.xyz - tcp)
         self.refined.pop(color, None)
         self.stacked = {t: b for t, b in self.stacked.items() if color not in (t, b)}
-        self.show(without=color)
         self.held_yaw = wrap90(seen.yaw - self.kin.yaw(self.r.q()))
 
     def squeeze_align(self, color: str, c: Cube) -> Cube:
@@ -488,115 +402,6 @@ class Stacker:
                 return c
         raise StepFailed(f"{color} would not turn square to the jaws")
 
-    def topdown(self, color: str, c: Cube, dest=None):
-        """Grip a cube on the table straight down and turn it so its faces match the
-        tilted grasp, in place or (``dest``) after carrying it low to another spot.
-
-        The straight-down grip can take the cube by either pair of faces, so it
-        also gets at cubes that the tilted gripper cannot reach between.
-        """
-        spot = c.xyz[:2] if dest is None else np.asarray(dest, float)
-        turn = wrap90(self.heading(spot) - c.yaw)
-        self.say(f"turn {color} by {np.degrees(turn):.0f} deg" + (" (faces must match the jaw axis)" if dest is None
-                 else f" and move it to ({spot[0] * 1000:.0f}, {spot[1] * 1000:.0f})"))
-        best = self.plan_topdown(color, c, dest)
-        if best is None:
-            self.check("reach", False, f"no straight-down grip on {color} is reachable and clear")
-            raise StepFailed(f"cannot grip {color} straight down")
-        q_pre = best[1]
-        q_from = np.r_[self.r.ref[:5], q_pre[5]]
-        try:
-            way = self._route(q_from, q_pre, to_far=True)
-        except NeedHelp:
-            raise StepFailed(f"no clear way down to {color}")
-        self._do_topdown(color, dest, best, way, q_from)
-
-    def plan_topdown(self, color: str, c: Cube, dest=None):
-        """Straight-down grip, turn (and low carry to ``dest``) that is reachable and clear, or None."""
-        s = self.size
-        spot = c.xyz[:2] if dest is None else np.asarray(dest, float)
-        turn = wrap90(self.heading(spot) - c.yaw)
-        z_pre, z_g, z_carry = self.tz + 0.058, c.xyz[2], self.tz + 0.062
-        floor = c.xyz[2] - s / 2
-        seed0 = np.array([0, 0.3, 0.2, 1.2, 0, 0.0])
-        best = None
-        for jaw in (self.jaw_open, self.jaw_narrow):
-            for k in range(4):
-                yaw = c.yaw + k * np.pi / 2
-                xd = np.array([np.cos(yaw), np.sin(yaw)])
-                p = c.xyz[:2] - xd * (s / 2 + CLEAR)
-                q_pre, pe, oe = self.kin.ik(np.r_[p, z_pre], seed0, tilt=0.0, yaw=yaw, jaw=jaw)
-                if pe > 0.002 or oe > 0.03:
-                    continue
-                try:
-                    down = self.kin.line(q_pre, np.r_[p, z_g], tilt=0.0, jaw=jaw)
-                    q_shut = np.r_[down[-1][:5], self.jaw_shut]
-                    yf = yaw + turn
-                    if dest is None:
-                        move = self.kin.line(q_shut, np.r_[p, z_g + 0.006], tilt=0.0, yaw1=yf, jaw=self.jaw_shut)
-                        lower = self.kin.line(move[-1], np.r_[p, z_g + 0.001], tilt=0.0, jaw=self.jaw_shut)
-                        p_end = p
-                    else:
-                        p_end = spot - np.array([np.cos(yf), np.sin(yf)]) * s / 2
-                        lift = self.kin.line(q_shut, np.r_[p, z_carry], tilt=0.0, jaw=self.jaw_shut)
-                        carry = self.kin.line(lift[-1], np.r_[p_end, z_carry], tilt=0.0, yaw1=yf, jaw=self.jaw_shut)
-                        move = lift + carry
-                        lower = self.kin.line(move[-1], np.r_[p_end, z_g + 0.001], tilt=0.0, jaw=self.jaw_shut)
-                except ValueError:
-                    continue
-                if not self.path_clear([q_pre] + down, ignore=(color,), floor=floor):
-                    continue
-                if dest is not None and not (self.path_clear(lift, ignore=(color,), floor=floor) and
-                                             self.path_clear(carry, ignore=(color,), margin=0.012) and
-                                             self.path_clear(lower, ignore=(color,), floor=floor)):
-                    continue
-                cost = abs(q_pre[4]) + abs(move[-1][4])
-                if best is None or cost < best[0]:
-                    best = (cost, q_pre, down, q_shut, move, lower, p_end)
-            if best is not None:
-                break
-        return best
-
-    def _do_topdown(self, color, dest, best, way, q_from):
-        s, z_pre = self.size, self.tz + 0.058
-        _, q_pre, down, q_shut, move, lower, p_end = best
-        self.go(way, "above (straight down)")
-        self.mode = "top"
-        # The cube was measured from another arm posture. Measure it again from here, where
-        # the camera and the fingers share the same joint errors, and re-aim if it differs.
-        c0 = self.world[color]
-        seen = self.look(color, c0.xyz, radius=0.04) if self.has_wrist else None
-        extra = []
-        if seen is not None and not seen.partial and np.linalg.norm(seen.xyz[:2] - c0.xyz[:2]) > 0.0015:
-            again = self.plan_topdown(color, seen, dest)
-            if again is not None and np.abs(again[1][:5] - q_pre[:5]).max() < 0.25:
-                self.check("visible", True, f"{color} re-aimed from above by "
-                           f"{np.round((seen.xyz[:2] - c0.xyz[:2]) * 1000, 1)} mm")
-                extra, best = [q_pre], again
-                _, q_pre, down, q_shut, move, lower, p_end = best
-                self.go([q_pre], "re-aim")
-        way = way[:-1] + extra + [q_pre]
-        self.go(down, "descend", speed=0.8)
-        self.r.move(q_shut, grip_free=True, settle=0.5)
-        gap = self.kin.opening(self.r.q()[5])
-        if not self.check("grip", s - 0.006 < gap < s + 0.004, f"jaw stalled at {gap * 1000:.1f} mm"):
-            q_open = np.r_[down[-1][:5], q_pre[5]]
-            self.go([q_open] + down[::-1][1:] + [q_pre] + way[::-1][1:] + [q_from], "back out")
-            self.mode = "tilt"
-            raise StepFailed(f"straight-down grasp of {color} missed")
-        self.go(move + lower, "turn" if dest is None else "carry low", grip_free=True, speed=0.7)
-        gap = self.kin.opening(self.r.q()[5])
-        self.check("hold", s - 0.006 < gap < s + 0.004, f"jaw at {gap * 1000:.1f} mm when setting {color} down")
-        q_open = np.r_[lower[-1][:5], q_pre[5]]
-        self.go(q_open, "release")
-        # Leave the way we came (that path was checked and has just been driven).
-        back = [np.r_[q[:5], q_pre[5]] for q in (lower[::-1][1:] + move[::-1])] if dest is not None else \
-            self.kin.line(q_open, np.r_[p_end, z_pre], tilt=0.0)
-        self.go(back + [q_pre] + way[::-1][1:] + [q_from], "back up")
-        self.mode = "tilt"
-        self.refined.pop(color, None)
-
-    # --------------------------------------------------------------- placing
     def place(self, color: str, target: np.ndarray, layer: int):
         """Put the held cube down with its centre at ``target`` (xyz)."""
         s = self.size
@@ -629,11 +434,8 @@ class Stacker:
         up = self.kin.line(back[-1], np.r_[(p_now - R[:, 0] * 0.005)[:2], self.z_hi], tilt=TILT, jaw=self.jaw_open)
         self.go(back + up, "retreat")
         self.held_off = None
-        if self.has_wrist:
-            q = self.pose_over(target[:2], self.z_hi, self.gap_open / 2, self.r.q(), self.jaw_open)
-            self.travel(q, "look at the result")
-        else:
-            self.go_home()      # the fixed camera needs the arm out of the way
+        q = self.pose_over(target[:2], self.z_hi, self.gap_open / 2, self.r.q(), self.jaw_open)
+        self.travel(q, "look at the result")
         seen = self.look(color, target)
         if seen is None:
             self.check("placed", False, f"{color} not seen at the target")
@@ -647,7 +449,6 @@ class Stacker:
         self.check("placed", ok, f"{color} on layer {seen.layer} (want {layer}), xy error "
                    f"{np.round(err * 1000, 1)} mm, height off {seen.height_err * 1000:+.1f} mm")
         self.world[color] = seen
-        self.show()
         if seen.cam == "wrist":
             self.refined[color] = seen
         if ok and layer > 1:
@@ -659,43 +460,21 @@ class Stacker:
             raise StepFailed(f"{color} did not end up on target")
 
     # -------------------------------------------------------------- deciding
-    def free_spot(self, near, avoid: list[np.ndarray], column=None, topdown: bool = False) -> np.ndarray:
-        """Nearest free table spot the tilted grasp can serve (also once ``column`` stands).
-
-        ``topdown``: the spot must also be within reach of the straight-down grip.
-        """
+    def free_spot(self, near, avoid: list[np.ndarray], column=None) -> np.ndarray:
+        """Find a reachable, clear table position for a misplaced cube."""
         ws = self.cfg["workspace"]
         cands = [np.array([x, y]) for x in np.arange(ws["x"][0] + 0.02, ws["x"][1], 0.02)
                  for y in np.arange(ws["y"][0] + 0.02, ws["y"][1], 0.02)]
         for p in sorted(cands, key=lambda p: np.linalg.norm(p - near)):
             if any(np.linalg.norm(p - a) < 0.07 for a in avoid) or not self.tilt_reachable(p, 1):
                 continue
-            if topdown and np.linalg.norm(p - self.kin.PAN_AXIS[:2]) > 0.235:
-                continue
             if self.access_ok(p, self.tz + self.size / 2, column=column):
                 return p
         raise NeedHelp("no free reachable spot on the table")
 
-    def decide(self):
-        """Next action from the observed state: None (done), (colour, target xyz, layer,
-        colour of the cube it goes on or None), ("relocate", colour, xy) for a straight-down
-        move, or ("closer", colour, xy) to fetch a cube that must be turned but lies beyond
-        the straight-down reach."""
-        act = self._decide()
-        if act is None or isinstance(act[1], str):
-            return act
-        c = self.world[act[0]]
-        if not self.squeeze and c.layer == 1 and abs(wrap90(c.yaw - self.heading(c.xyz[:2]))) > ALIGN_TOL \
-                and self.plan_topdown(act[0], c) is None:
-            dest = self.free_spot(c.xyz[:2], [o.xyz[:2] for o in self.world.values()],
-                                  (self.world[self.order[0]].xyz[:2], len(self.order) - 1), topdown=True)
-            self.say(f"{act[0]} must be turned but is beyond the straight-down reach: bringing it closer")
-            return "closer", act[0], dest
-        return act
-
     def _decide(self):
         s, w, n = self.size, self.world, len(self.order)
-        groups = perception.stacks(w, s)
+        groups = cubes.stacks(w, s)
         above = {}
         for g in groups:
             for lo, hi in zip(g, g[1:]):
@@ -746,19 +525,7 @@ class Stacker:
             if self.access_ok(c.xyz[:2], c.xyz[2], ignore=(name,)):
                 self.say(f"{name} would be cut off by the stack later: moving it aside first")
                 return to_table(name, final)
-            # No room for the tilted gripper now: take it out straight down if that works,
-            # otherwise clear what stands next to it (top cube first).
-            dest = self.free_spot(c.xyz[:2], all_xy, final, topdown=True)
-            if not self.squeeze and self.plan_topdown(name, c, dest) is not None:
-                self.say(f"{name} has no room for the tilted gripper: moving it with a straight-down grip")
-                return "relocate", name, dest
-            for o in sorted((o for o in w.values() if o.color != name),
-                            key=lambda o: np.linalg.norm(o.xyz[:2] - c.xyz[:2]))[:2]:
-                t = w[top_of(o.color)]
-                if self.access_ok(t.xyz[:2], t.xyz[2], ignore=(t.color,)):
-                    self.say(f"{name} is boxed in: moving {t.color} away first")
-                    return to_table(t.color, final)
-            raise NeedHelp(f"the {name} cube cannot be gripped: other cubes are in the way")
+            raise NeedHelp(f"{name} is blocked; clear the work area and retry")
         return nxt, self.stack_target(k), k + 1, top.color
 
     def stack_target(self, k: int) -> np.ndarray:
@@ -793,7 +560,7 @@ class Stacker:
                 self.observe()
             except (StepFailed, ValueError) as exc:
                 raise NeedHelp(f"could not get to the observation pose: {exc}")
-            act = self.decide()
+            act = self._decide()
             if act is None:
                 offs = [np.linalg.norm(self.world[a].xyz[:2] - self.world[b].xyz[:2]) * 1000
                         for a, b in zip(self.order, self.order[1:])]
@@ -801,35 +568,19 @@ class Stacker:
                            f", offsets between layers {np.round(offs, 1)} mm")
                 self.say("done")
                 return {"ok": True, "cycles": cycle, "offsets_mm": offs}
-            if act[0] in ("relocate", "closer"):
-                color = act[1]
-                try:
-                    if act[0] == "closer":
-                        self.pick(color, sloppy=True)
-                        self.place(color, np.r_[act[2], self.tz + self.size / 2], 1)
-                    else:
-                        c = self.hover_look(color, self.world[color], "before moving it") \
-                            if self.access_ok(self.world[color].xyz[:2], self.z_hi) else self.world[color]
-                        self.topdown(color, c, dest=act[2])
-                    self.fail[color] = 0
-                except (StepFailed, ValueError) as exc:
-                    self.fail[color] += 1
-                    self.say(f"step failed ({exc}); attempt {self.fail[color]} of {self.max_attempts}")
-                    self.recover()
-                    if self.fail[color] >= self.max_attempts:
-                        raise NeedHelp(f"{color}: {exc} ({self.max_attempts} attempts)")
-                continue
             color, target, layer, on = act
             try:
-                if on is not None and on not in self.refined and self.has_wrist:
+                if on is not None and on not in self.refined:
                     self.hover_look(on, self.world[on], "top of the stack")
                     target = self.stack_target(layer - 1)
                 self.pick(color)
                 self.place(color, target, layer)
                 self.fail[color] = 0
-            except (StepFailed, ValueError) as exc:
+            except StepFailed as exc:
                 self.fail[color] += 1
                 self.say(f"step failed ({exc}); attempt {self.fail[color]} of {self.max_attempts}")
+                if self.held_off is not None:
+                    raise NeedHelp(f"{color}: failed while holding a cube: {exc}") from exc
                 self.recover()
                 if self.fail[color] >= self.max_attempts:
                     raise NeedHelp(f"{color}: {exc} ({self.max_attempts} attempts)")

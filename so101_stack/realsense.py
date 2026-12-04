@@ -1,9 +1,9 @@
 """Intel RealSense D4xx capture: colour + depth aligned to colour, in metres.
 
-    python -m so101_stack.robot.realsense info            list cameras (model, serial, USB, modes in use)
-    python -m so101_stack.robot.realsense snap <outdir>   save colour, depth (16-bit PNG, 0.1 mm units),
+    python -m so101_stack.realsense info            list cameras (model, serial, USB, modes in use)
+    python -m so101_stack.realsense snap <outdir>   save colour, depth (16-bit PNG, 0.1 mm units),
                                               a colourised depth image and intrinsics per camera
-    python -m so101_stack.robot.realsense selftest        check the SDK path without a camera
+    python -m so101_stack.realsense selftest        check the SDK path without a camera
 
 What matters when using these cameras (D405 on the wrist, D435/D455 fixed):
 

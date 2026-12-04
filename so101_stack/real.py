@@ -2,11 +2,11 @@
 
 The previous layout completed one live four-cube stack on 2026-12-03.
 This reorganized package has not been re-tested on hardware. Before motion:
-``check_arm.py status``, ``python -m so101_stack.robot.realsense snap``,
+``check_arm.py status``, ``python -m so101_stack.realsense snap``,
 then inspect the local arm and camera calibration.
 
 Joint angles are those of the SO-101 model: q = sign * (ticks - zero) * 2 pi / 4096.
-Motion goes through ``robot.control.Controller`` (torque caps, contact yielding,
+Motion goes through ``control.Controller`` (torque caps, contact yielding,
 watchdog), so a blocked move stops and holds instead of pushing.
 """
 
@@ -60,7 +60,7 @@ class VideoLog:
 class RealRobot:
     max_speed = 0.55          # rad/s for the fastest joint (controller limit is 400 ticks/s = 0.61)
 
-    def __init__(self, cfg: dict, cameras=("global", "wrist"), out: Path | None = None):
+    def __init__(self, cfg: dict, out: Path | None = None):
         from .control import Controller, Limits
         from . import control
         from . import realsense
@@ -73,18 +73,18 @@ class RealRobot:
         self.out = out
         self.log, self.marks = [], []
         self.t0 = time.time()
-        serials = realsense.pick_serials({n: cfg["cameras"][n].get("serial") for n in cameras})
-        missing = [n for n in cameras if n not in serials]
+        serials = realsense.pick_serials({"wrist": cfg["cameras"]["wrist"].get("serial")})
+        missing = ["wrist"] if "wrist" not in serials else []
         if missing:
             raise RuntimeError(f"RealSense for {missing} not found: {realsense.list_devices()}")
-        self.cameras = list(cameras)
+        self.cameras = ["wrist"]
         self.video = None
         self.cams = {}
-        for n in cameras:
+        for n in self.cameras:
             c = cfg["cameras"][n]
             w, h = c.get("stream", [848, 480])
             hook = None
-            if out is not None and self.video is None and n == ("global" if "global" in cameras else cameras[0]):
+            if out is not None:
                 self.video = VideoLog(out / "video.mp4", (w, h))
                 hook = self.video.add
             self.cams[n] = realsense.Camera(serials[n], w, h, on_frame=hook)
